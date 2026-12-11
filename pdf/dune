@@ -1,0 +1,50 @@
+(library
+ (name pdf)
+ (libraries guitype)
+ (foreign_archives pdf_toolkit)
+ (c_library_flags
+  (:include link_flags.sexp)))
+
+; PDF-Writer is a package of ours for air/OS. Elsewhere it is stubs that refuse
+; a call, so the Mac builds and lints all of it, and runs the tests that need no
+; Haiku.
+
+(foreign_library
+ (archive_name pdf_toolkit)
+ (enabled_if
+  (= %{system} beos))
+ (language cxx)
+ (names pdf_stubs)
+ (flags
+  (:standard
+   -std=c++17
+   -Wall
+   -Wno-unknown-pragmas
+   -DPDFHUMMUS_NO_OPENSSL=1
+   -DPDFHUMMUS_NO_TIFF=1
+   -I/boot/system/develop/headers/PDFWriter
+   -I/boot/system/develop/headers/PDFWriter/freetype)))
+
+(foreign_library
+ (archive_name pdf_toolkit)
+ (enabled_if
+  (<> %{system} beos))
+ (language c)
+ (names elsewhere_stubs))
+
+(rule
+ (enabled_if
+  (= %{system} beos))
+ (action
+  (with-stdout-to
+   link_flags.sexp
+   (echo
+    "(-L/boot/system/develop/lib -lPDFWriter -ltranslation -lbe -lstdc++)"))))
+
+(rule
+ (enabled_if
+  (<> %{system} beos))
+ (action
+  (with-stdout-to
+   link_flags.sexp
+   (echo "()"))))

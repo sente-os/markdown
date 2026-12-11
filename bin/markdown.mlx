@@ -1,0 +1,848 @@
+(* Markdown, a document a window: read as a page, or edited as it is
+   written. A document opened in a window that has one opens in a window of
+   its own, in a process of its own, as StyledEdit's do. *)
+
+open Guitype
+module R = Reactive
+module D = Drawing
+module File = Document.File
+module Format = Document.Format
+module History = Document.History
+module Layout = Document.Layout
+module Page = Document.Page
+module Source = Document.Source
+
+let signature = "application/x-vnd.sente-markdown"
+let markdown = "text/markdown"
+
+type mode = Read | Edit
+type error = [ `Not_text | `File of string ]
+
+let error_to_string : error -> string = function
+  | `Not_text -> "It is not a text file."
+  | `File message -> message
+
+(* A document's file: where it is, what was last read from it or written to
+   it, and when it was last changed then. *)
+type stored = { path : string; contents : File.t; modified : float }
+
+let modified path =
+  match Unix.stat path with
+  | stat -> Ok stat.st_mtime
+  | exception Unix.Unix_error (e, _, _) -> Error (`File (Unix.error_message e))
+
+let load path : (stored, error) result =
+  let ( let* ) = Result.bind in
+  let* bytes =
+    match In_channel.with_open_bin path In_channel.input_all with
+    | bytes -> Ok bytes
+    | exception Sys_error message -> Error (`File message)
+  in
+  let* contents = File.of_bytes bytes in
+  let* modified = modified path in
+  Ok { path; contents; modified }
+
+(* In place, so what Tracker keeps on the file stays on it. *)
+let store path contents : (stored, error) result =
+  let ( let* ) = Result.bind in
+  let is_new = not (Sys.file_exists path) in
+  let* () =
+    match
+      Out_channel.with_open_bin path (fun channel ->
+          Out_channel.output_string channel (File.to_bytes contents))
+    with
+    | () -> Ok ()
+    | exception Sys_error message -> Error (`File message)
+  in
+  let* modified = modified path in
+  (if is_new then
+     (* The system knows it by its name too. *)
+     match Haiku.File_type.set ~type_:markdown path with
+     | Ok () | Error _ -> ());
+  Ok { path; contents; modified }
+
+let refuse text = Dialog.alert ~kind:Stop ~text ~buttons:[ ("OK", ()) ] ()
+
+let start program arguments =
+  match Program.start ~arguments program with
+  | Ok () -> ()
+  | Error e -> refuse (Program.error_to_string e)
+
+let new_window arguments = start Sys.executable_name arguments
+
+(* An address's bytes, those written as "%20" is. *)
+let decoded address =
+  let b = Buffer.create (String.length address) in
+  let hex at =
+    if at + 2 < String.length address then
+      int_of_string_opt ("0x" ^ String.sub address (at + 1) 2)
+    else None
+  in
+  let rec next at =
+    if at < String.length address then
+      match (address.[at], hex at) with
+      | '%', Some code ->
+          Buffer.add_char b (Char.chr (code land 0xff));
+          next (at + 3)
+      | c, _ ->
+          Buffer.add_char b c;
+          next (at + 1)
+  in
+  next 0;
+  Buffer.contents b
+
+(* A file or folder as a link or a picture names it. *)
+let local ~folder name =
+  let name =
+    match String.index_opt name '#' with
+    | Some i -> String.sub name 0 i
+    | None -> name
+  in
+  let name = decoded name in
+  if Filename.is_relative name then Filename.concat folder name else name
+
+let is_web address =
+  List.exists
+    (fun prefix -> String.starts_with ~prefix (String.lowercase_ascii address))
+    [ "http://"; "https://"; "mailto:"; "ftp://"; "gopher://"; "gemini://" ]
+
+let is_markdown path =
+  List.mem
+    (String.lowercase_ascii (Filename.extension path))
+    [ ".md"; ".markdown" ]
+
+(* Only a document is opened: anything else a file says to open is shown in
+   its folder, as it may be a program. *)
+let follow ~folder address =
+  if is_web address then start "/bin/open" [ address ]
+  else if not (String.starts_with ~prefix:"#" address) then
+    let path = local ~folder address in
+    if not (Sys.file_exists path) then
+      refuse (Printf.sprintf "There is no \u{201c}%s\u{201d}." address)
+    else if is_markdown path then new_window [ path ]
+    else
+      match Haiku.Tracker.show path with
+      | Ok () -> ()
+      | Error e -> refuse (Haiku.error_to_string e)
+
+(* A word's width is asked for over and over as a page is set again. *)
+let measure =
+  let known = Hashtbl.create 4096 in
+  fun ~bold ~(face : D.face) ~size text ->
+    let style =
+      match face with Regular -> "r" | Italic -> "i" | Fixed -> "f"
+    in
+    let key =
+      String.concat "\n"
+        [ style; Bool.to_string bold; Float.to_string size; text ]
+    in
+    match Hashtbl.find_opt known key with
+    | Some width -> width
+    | None ->
+        let width = D.text_width ~bold ~face ~size text in
+        Hashtbl.replace known key width;
+        width
+
+(* Paper as large as the user's country has it, in points. *)
+let paper () : Pdf.Sheet.paper =
+  match Locale.country () with
+  | Some
+      ( "US" | "CA" | "MX" | "PH" | "CL" | "CO" | "CR" | "GT" | "NI" | "PA"
+      | "PR" | "SV" | "VE" ) ->
+      { width = 612.; height = 792.; margin = 60. }
+  | Some _ | None -> { width = 595.; height = 842.; margin = 60. }
+
+(* The page as it is read, black on white, in a file of its own. *)
+let export ~folder ~title page path =
+  let paper = paper () in
+  let room = Pdf.Sheet.room paper in
+  Pdf.File.save path ~title ~paper (fun ~measure ~picture ->
+      let picture name =
+        Option.map
+          (fun (read : D.picture) ->
+            (* A picture's pixel is smaller on paper than on a screen. *)
+            {
+              read with
+              width = read.width *. 0.75;
+              height = read.height *. 0.75;
+            })
+          (picture (local ~folder name))
+      in
+      let layout =
+        Layout.set ~tall:room ~measure ~picture ~width:paper.width ~em:11. page
+      in
+      let drawn from upto : string D.t list =
+        let seen : D.rect =
+          {
+            left = 0.;
+            right = paper.width;
+            top = from +. 0.5;
+            bottom = upto -. 0.5;
+          }
+        in
+        List.filter_map
+          (function
+            | D.Shape shape -> Some (D.Shape shape)
+            | Area (frame, { Layout.act = Some (Follow address); word = Some _ })
+              when is_web address ->
+                Some (D.Area (frame, address))
+            | Area (_, { act = Some (Follow _ | Tick _) | None; _ }) -> None)
+          (Layout.draw layout ~seen ~selected:None)
+      in
+      List.map
+        (fun (from, upto) : Pdf.File.page ->
+          let headings =
+            List.filter_map
+              (fun ({ level; title; top } : Layout.heading) :
+                   Pdf.File.heading option ->
+                if top >= from && top < upto then Some { level; title; top }
+                else None)
+              (Layout.headings layout)
+          in
+          { from; upto; headings; drawing = drawn from upto })
+        (Layout.pages ~height:room layout))
+
+type selection = { first : int; last : int }
+
+(* The page, read: words are selected by dragging over them. *)
+module Reader = struct
+  let make ~page ~folder ~selected ~select ~shown ~on_act () =
+    let set_at = ref None in
+    (* Set again only for another width, page, or picture read since. *)
+    let layout (size : D.size) =
+      let page = R.get page and folder = R.get folder in
+      let read name = size.read (local ~folder name) in
+      let pictures = Page.pictures page in
+      let found = List.map read pictures in
+      match !set_at with
+      | Some (page', width, em, found', layout)
+        when page == page'
+             && Float.equal width size.width
+             && Float.equal em size.em
+             && List.equal
+                  (fun a b -> Option.is_some a = Option.is_some b)
+                  found found' ->
+          layout
+      | Some _ | None ->
+          let picture name = size.read (local ~folder name) in
+          let layout =
+            Layout.set ~measure ~picture ~width:size.width ~em:size.em page
+          in
+          set_at := Some (page, size.width, size.em, found, layout);
+          shown := Some layout;
+          layout
+    in
+    (* Where the mouse was pressed, while it is. *)
+    let pressed = ref None in
+    let draw (size : D.size) =
+      let layout = layout size in
+      let seen = size.seen () in
+      let around = seen.bottom -. seen.top in
+      let whole : D.rect =
+        { left = 0.; top = 0.; right = size.width; bottom = size.height }
+      in
+      D.area whole { Layout.word = None; act = None }
+      :: Layout.draw layout
+           ~seen:
+             {
+               seen with
+               top = seen.top -. around;
+               bottom = seen.bottom +. around;
+             }
+           ~selected:
+             (Option.map
+                (fun { first; last } -> (first, last))
+                (R.get selected))
+    in
+    Canvas.make ~width:(Const 20.)
+      ~height:(Const (fun size -> Layout.height (layout size) /. size.em))
+      ~draw:(Const draw)
+      ~on_press:(fun (target : Layout.target) ->
+        pressed := Some target;
+        select None)
+      ~on_hover:(fun target ->
+        match (!pressed, target) with
+        | Some { word = Some from; _ }, Some { Layout.word = Some upto; _ }
+          when from <> upto
+               || Option.is_some (R.untrack (fun () -> R.get selected)) ->
+            select
+              (Some { first = Int.min from upto; last = Int.max from upto })
+        | (Some _ | None), _ -> ())
+      ~on_release:(fun () ->
+        let was = !pressed in
+        pressed := None;
+        match was with
+        | Some { act = Some act; _ }
+          when Option.is_none (R.untrack (fun () -> R.get selected)) ->
+            on_act act
+        | Some _ | None -> ())
+      ()
+end
+
+let counted count one =
+  if count = 1 then "1 " ^ one else Printf.sprintf "%d %ss" count one
+
+(* What the bar at the window's foot says of the document. *)
+let status ~words ~text () =
+  let characters () =
+    String.fold_left
+      (fun count c -> if Char.code c land 0xc0 = 0x80 then count else count + 1)
+      0 (R.get text)
+  in
+  let draw ({ width; height; em; _ } : D.size) =
+    [
+      (* Clear of the corner the window is sized by. *)
+      D.text ~align:Right
+        (Mixed (Panel, Panel_text, 0.8))
+        ~size:(0.9 *. em)
+        { x = width -. (1.6 *. em); y = Float.round (height /. 2.) }
+        (counted (R.get words) "word"
+        ^ ", "
+        ^ counted (characters ()) "character");
+    ]
+  in
+  Canvas.make ~width:(Const 20.)
+    ~height:(Const (fun _ -> 2.1))
+    ~draw:(Const draw) ()
+
+type tool =
+  | Mark of Source.mark
+  | Make of Format.paragraph
+  | Link
+  | Image
+  | Table
+
+let tools : tool Tools.tool list list =
+  [
+    [
+      { value = Mark Bold; tip = "Bold"; draw = Icons.bold };
+      { value = Mark Italic; tip = "Italic"; draw = Icons.italic };
+      { value = Mark Struck; tip = "Strikethrough"; draw = Icons.struck };
+      { value = Mark Code; tip = "Code"; draw = Icons.code };
+    ];
+    [
+      { value = Make Bullets; tip = "Bulleted list"; draw = Icons.bullets };
+      { value = Make Numbers; tip = "Numbered list"; draw = Icons.numbers };
+      { value = Make Tasks; tip = "Task list"; draw = Icons.tasks };
+      { value = Make Quote; tip = "Quote"; draw = Icons.quote };
+    ];
+    [
+      { value = Link; tip = "Link"; draw = Icons.link };
+      { value = Image; tip = "Image"; draw = Icons.image };
+      { value = Table; tip = "Table"; draw = Icons.table };
+    ];
+  ]
+
+(* The one the window is in is pressed in. *)
+let modes : mode Tools.tool list list =
+  [
+    [
+      { value = Read; tip = "Read"; draw = Icons.page };
+      { value = Edit; tip = "Edit"; draw = Icons.pencil };
+    ];
+  ]
+
+let styles : (string * Format.paragraph) list =
+  [
+    ("Text", Text);
+    ("Heading 1", Heading 1);
+    ("Heading 2", Heading 2);
+    ("Heading 3", Heading 3);
+  ]
+
+let same_paragraph (a : Format.paragraph) (b : Format.paragraph) =
+  match (a, b) with
+  | Text, Text
+  | Bullets, Bullets
+  | Numbers, Numbers
+  | Tasks, Tasks
+  | Quote, Quote ->
+      true
+  | Heading a, Heading b -> a = b
+  | (Text | Heading _ | Bullets | Numbers | Tasks | Quote), _ -> false
+
+let span (s : Source.span) : Text_area.span =
+  {
+    from = s.from;
+    upto = s.upto;
+    size =
+      (match s.look.size with
+      | Body -> Body
+      | Section -> Heading
+      | Title -> Title);
+    bold = s.look.bold;
+    italic = s.look.italic;
+    fixed = s.look.fixed;
+    tone = (if s.look.muted then Muted else if s.look.link then Link else Text);
+  }
+
+let start_of text : Format.t = { text; from = 0; upto = 0 }
+
+(* The system takes a file for what it carries, or else for what its contents
+   say: any text is plain text, whatever its name. So what is Markdown's by
+   its name is told so on the file. *)
+let mark path =
+  match Haiku.File_type.of_file path with
+  | Some type_
+    when (not (String.equal type_ markdown)) && File.is_markdown ~type_ path
+    -> (
+      match Haiku.File_type.set ~type_:markdown path with
+      | Ok () -> ()
+      | Error e ->
+          prerr_endline
+            ("Markdown could not mark a file: " ^ Haiku.error_to_string e))
+  | Some _ | None -> ()
+
+let mark_all () =
+  let seen = Hashtbl.create 64 and found = Eio.Stream.create Int.max_int in
+  let paths =
+    Haiku.Query.live ~volumes:[ "/boot/home" ]
+      (Const
+         (Some
+            {|((name=="*.[mM][dD]")||(name=="*.[mM][aA][rR][kK][dD][oO][wW][nN]"))|}))
+  in
+  R.create_effect (fun () ->
+      List.iter
+        (fun path ->
+          if not (Hashtbl.mem seen path) then (
+            Hashtbl.add seen path ();
+            Eio.Stream.add found path))
+        (R.get paths));
+  App.fork (fun () ->
+      while true do
+        mark (Eio.Stream.take found);
+        Eio.Fiber.yield ()
+      done)
+
+let program () =
+  (match Haiku.File_type.claim markdown ~app:signature with
+  | Ok () -> ()
+  | Error e ->
+      prerr_endline
+        ("Markdown could not claim its files: " ^ Haiku.error_to_string e));
+  mark_all ();
+  let stored, set_stored = R.create_signal None in
+  let history, set_history = R.create_signal (History.start (start_of "")) in
+  let mode, set_mode = R.create_signal Edit in
+  let now () = History.now (R.get history) in
+  let text = R.create_memo ~equals:String.equal (fun () -> (now ()).text) in
+  let kept () =
+    match R.get stored with
+    | Some { contents; _ } -> contents
+    | None -> File.empty
+  in
+  let is_changed =
+    R.create_memo ~equals:Bool.equal (fun () ->
+        not (String.equal (R.get text) (kept ()).text))
+  in
+  let name =
+    R.create_memo ~equals:String.equal (fun () ->
+        match R.get stored with
+        | Some { path; _ } -> Filename.basename path
+        | None -> "Untitled")
+  in
+  let folder =
+    R.create_memo ~equals:String.equal (fun () ->
+        match R.get stored with
+        | Some { path; _ } -> Filename.dirname path
+        | None -> "/boot/home")
+  in
+  let page = R.create_memo (fun () -> Page.of_string (R.get text)) in
+  let words =
+    R.create_memo ~equals:Int.equal (fun () -> Page.words (R.get page))
+  in
+  let spans =
+    R.create_memo (fun () -> List.map span (Source.spans (R.get text)))
+  in
+  let change f =
+    R.update set_history (fun history ->
+        History.changed (f (History.now history)) history)
+  in
+
+  (* What is read is selected by its words, until the page changes. *)
+  let selected, set_selected = R.create_signal None in
+  let shown = ref None in
+  R.create_effect (fun () ->
+      ignore (R.get page : Page.block list);
+      R.set set_selected None);
+
+  (* Writes the document to [path]: whether it did. *)
+  let write path =
+    match store path { (kept ()) with text = R.get text } with
+    | Ok written ->
+        R.set set_stored (Some written);
+        true
+    | Error e ->
+        refuse
+          (Printf.sprintf "\u{201c}%s\u{201d} could not be saved. %s"
+             (Filename.basename path) (error_to_string e));
+        false
+  in
+  let save_as () =
+    let folder = R.get folder and is_new = Option.is_none (R.get stored) in
+    let name = if is_new then "Untitled.md" else R.get name in
+    match Dialog.save_file ~title:"Save as" ~folder ~name () with
+    | Some path -> write path
+    | None -> false
+  in
+  let save () =
+    match R.get stored with
+    | None -> save_as ()
+    | Some { path; modified = was; _ } -> (
+        match modified path with
+        | Ok now when not (Float.equal now was) ->
+            let text =
+              Printf.sprintf
+                "\u{201c}%s\u{201d} was changed by another program since it \
+                 was opened. Saving replaces what it has now."
+                (Filename.basename path)
+            in
+            Dialog.alert ~kind:Warning ~text
+              ~buttons:[ ("Cancel", false); ("Save", true) ]
+              ()
+            && write path
+        | Ok _ | Error _ -> write path)
+  in
+  let export_pdf () =
+    let folder = R.get folder in
+    let title = Filename.remove_extension (R.get name) in
+    match
+      Dialog.save_file ~title:"Export as PDF" ~folder ~name:(title ^ ".pdf") ()
+    with
+    | None -> ()
+    | Some path -> (
+        match export ~folder ~title (R.get page) path with
+        | Ok () -> (
+            match Haiku.File_type.set ~type_:"application/pdf" path with
+            | Ok () | Error _ -> ())
+        | Error e ->
+            refuse
+              (Printf.sprintf "\u{201c}%s\u{201d} could not be exported. %s"
+                 (Filename.basename path)
+                 (Pdf.File.error_to_string e)))
+  in
+  let close () =
+    if not (R.get is_changed) then App.quit ()
+    else
+      match
+        Dialog.alert ~kind:Warning
+          ~text:
+            (Printf.sprintf "Save the changes to \u{201c}%s\u{201d}?"
+               (R.get name))
+          ~buttons:[ ("Cancel", `Stay); ("Don't save", `Go); ("Save", `Save) ]
+          ()
+      with
+      | `Stay -> ()
+      | `Go -> App.quit ()
+      | `Save -> if save () then App.quit ()
+  in
+
+  (* A window with nothing in it takes the first document. *)
+  let is_free () =
+    Option.is_none (R.get stored) && String.equal (R.get text) ""
+  in
+  let open_here path =
+    match load path with
+    | Ok loaded ->
+        R.batch (fun () ->
+            R.set set_stored (Some loaded);
+            R.set set_history (History.start (start_of loaded.contents.text));
+            R.set set_mode Read)
+    | Error e ->
+        refuse
+          (Printf.sprintf "\u{201c}%s\u{201d} could not be opened. %s"
+             (Filename.basename path) (error_to_string e))
+  in
+  let open_paths paths =
+    match paths with
+    | [] -> ()
+    | first :: rest ->
+        let others =
+          if is_free () then (
+            open_here first;
+            rest)
+          else paths
+        in
+        List.iter (fun path -> new_window [ path ]) others
+  in
+  let ask_open () = open_paths (Dialog.open_files ~title:"Open" ()) in
+  App.on_open open_paths;
+
+  let act : Layout.act -> unit = function
+    | Follow address -> follow ~folder:(R.get folder) address
+    | Tick at -> (
+        let { text; from; upto } : Format.t = now () in
+        match Source.task_at text at with
+        | Error () -> ()
+        | Ok ticked ->
+            let was_saved =
+              Option.is_some (R.get stored) && not (R.get is_changed)
+            in
+            change (fun _ -> { text = ticked; from; upto });
+            if was_saved then ignore (save () : bool))
+  in
+
+  let image () =
+    match Dialog.open_files ~title:"Choose an image" ~button:"Insert" () with
+    | [] -> ()
+    | file :: _ ->
+        let beside = R.get folder ^ "/" in
+        let file =
+          if
+            Option.is_some (R.get stored)
+            && String.starts_with ~prefix:beside file
+          then
+            String.sub file (String.length beside)
+              (String.length file - String.length beside)
+          else file
+        in
+        change (Format.image ~file)
+  in
+  let use = function
+    | Mark mark -> change (Format.mark mark)
+    | Make paragraph -> change (Format.make paragraph)
+    | Link -> change Format.link
+    | Image -> image ()
+    | Table -> change Format.table
+  in
+  let lit = function
+    | Mark mark -> Format.is_marked mark (now ())
+    | Make paragraph -> same_paragraph paragraph (Format.paragraph (now ()))
+    | Link | Image | Table -> false
+  in
+  let style paragraph =
+    (* Made again what it is already, a heading would be none. *)
+    if not (same_paragraph paragraph (Format.paragraph (now ()))) then
+      change (Format.make paragraph)
+  in
+
+  let area =
+    <Text_area
+      value=(let { text; from; upto } : Format.t = now () in
+             { text; from; upto })
+      spans=(R.get spans)
+      on_change=(fun { text; from; upto } ->
+                  R.update set_history (fun history ->
+                      let typed : Format.t = { text; from; upto } in
+                      History.typed
+                        (Format.entered ~before:(History.now history) typed)
+                        history))
+    />
+  in
+  let reader =
+    <Scroll border=false>
+      (Reader.make ~page ~folder ~selected ~select:(R.set set_selected) ~shown
+         ~on_act:act ())
+    </Scroll>
+  in
+  let is_editing () = match R.get mode with Edit -> true | Read -> false in
+  let is_mode of_ =
+    match (of_, R.get mode) with
+    | Read, Read | Edit, Edit -> true
+    | (Read | Edit), _ -> false
+  in
+  let turn () = R.update set_mode (function Read -> Edit | Edit -> Read) in
+  let undo step =
+   fun () ->
+    R.update set_history (fun history ->
+        Option.value (step history) ~default:history)
+  in
+  let can step = Option.is_some (step (R.get history)) in
+  let select_all () =
+    match R.get mode with
+    | Edit -> Text_area.select_all area
+    | Read ->
+        R.set set_selected
+          (Option.map
+             (fun (first, last) -> { first; last })
+             (Option.bind !shown Layout.all))
+  in
+  let copy () =
+    match (R.get mode, R.get selected, !shown) with
+    | Edit, _, _ -> Text_area.copy area
+    | Read, Some { first; last }, Some layout ->
+        Clipboard.copy (Layout.text layout (first, last))
+    | Read, _, _ -> ()
+  in
+  let file_menu =
+    <Menu title="File">
+      <Menu.Item shortcut=(Command 'n') on_click=(fun () -> new_window [])>
+        "New"
+      </Menu.Item>
+      <Menu.Item shortcut=(Command 'o') on_click=ask_open>"Open…"</Menu.Item>
+      <Menu.Separator />
+      <Menu.Item
+        shortcut=(Command 's')
+        enabled=(R.get is_changed || Option.is_none (R.get stored))
+        on_click=(fun () -> ignore (save () : bool))>
+        (if Option.is_none (R.get stored) then "Save…" else "Save")
+      </Menu.Item>
+      <Menu.Item
+        shortcut=(Shift_command 's')
+        on_click=(fun () -> ignore (save_as () : bool))>
+        "Save as…"
+      </Menu.Item>
+      <Menu.Separator />
+      <Menu.Item on_click=export_pdf>"Export as PDF…"</Menu.Item>
+    </Menu>
+  in
+  let edit_menu =
+    <Menu title="Edit">
+      <Menu.Item
+        shortcut=(Command 'z')
+        enabled=(is_editing () && can History.undo)
+        on_click=(undo History.undo)>
+        "Undo"
+      </Menu.Item>
+      <Menu.Item
+        shortcut=(Shift_command 'z')
+        enabled=(is_editing () && can History.redo)
+        on_click=(undo History.redo)>
+        "Redo"
+      </Menu.Item>
+      <Menu.Separator />
+      <Menu.Item
+        shortcut=(Command 'x')
+        enabled=(is_editing ())
+        on_click=(fun () -> Text_area.cut area)>
+        "Cut"
+      </Menu.Item>
+      <Menu.Item shortcut=(Command 'c') on_click=copy>"Copy"</Menu.Item>
+      <Menu.Item
+        shortcut=(Command 'v')
+        enabled=(is_editing ())
+        on_click=(fun () -> Text_area.paste area)>
+        "Paste"
+      </Menu.Item>
+      <Menu.Item shortcut=(Command 'a') on_click=select_all>
+        "Select all"
+      </Menu.Item>
+    </Menu>
+  in
+  let marked mark = fun () -> use (Mark mark) in
+  let made paragraph = fun () -> use (Make paragraph) in
+  let styled paragraph = fun () -> style paragraph in
+  let format_menu =
+    <Menu title="Format">
+      <Menu.Item
+        shortcut=(Command 'b') enabled=(is_editing ()) on_click=(marked Bold)>
+        "Bold"
+      </Menu.Item>
+      <Menu.Item
+        shortcut=(Command 'i') enabled=(is_editing ()) on_click=(marked Italic)>
+        "Italic"
+      </Menu.Item>
+      <Menu.Item enabled=(is_editing ()) on_click=(marked Struck)>
+        "Strikethrough"
+      </Menu.Item>
+      <Menu.Item enabled=(is_editing ()) on_click=(marked Code)>
+        "Code"
+      </Menu.Item>
+      <Menu.Separator />
+      <Menu.Item
+        shortcut=(Command '0') enabled=(is_editing ()) on_click=(styled Text)>
+        "Text"
+      </Menu.Item>
+      <Menu.Item
+        shortcut=(Command '1')
+        enabled=(is_editing ())
+        on_click=(styled (Heading 1))>
+        "Heading 1"
+      </Menu.Item>
+      <Menu.Item
+        shortcut=(Command '2')
+        enabled=(is_editing ())
+        on_click=(styled (Heading 2))>
+        "Heading 2"
+      </Menu.Item>
+      <Menu.Item
+        shortcut=(Command '3')
+        enabled=(is_editing ())
+        on_click=(styled (Heading 3))>
+        "Heading 3"
+      </Menu.Item>
+      <Menu.Separator />
+      <Menu.Item enabled=(is_editing ()) on_click=(made Bullets)>
+        "Bulleted list"
+      </Menu.Item>
+      <Menu.Item enabled=(is_editing ()) on_click=(made Numbers)>
+        "Numbered list"
+      </Menu.Item>
+      <Menu.Item enabled=(is_editing ()) on_click=(made Tasks)>
+        "Task list"
+      </Menu.Item>
+      <Menu.Item enabled=(is_editing ()) on_click=(made Quote)>
+        "Quote"
+      </Menu.Item>
+      <Menu.Separator />
+      <Menu.Item
+        shortcut=(Command 'k')
+        enabled=(is_editing ())
+        on_click=(fun () -> use Link)>
+        "Link"
+      </Menu.Item>
+      <Menu.Item enabled=(is_editing ()) on_click=(fun () -> use Image)>
+        "Image…"
+      </Menu.Item>
+      <Menu.Item enabled=(is_editing ()) on_click=(fun () -> use Table)>
+        "Table"
+      </Menu.Item>
+    </Menu>
+  in
+  let view_menu =
+    <Menu title="View">
+      <Menu.Item
+        checked=(is_mode Read) on_click=(fun () -> R.set set_mode Read)>
+        "Read"
+      </Menu.Item>
+      <Menu.Item shortcut=(Command 'e') checked=(is_editing ()) on_click=turn>
+        "Edit"
+      </Menu.Item>
+    </Menu>
+  in
+  let menus = [ file_menu; edit_menu; format_menu; view_menu ] in
+  let formatting =
+    <Navigator>
+      <Choice
+        choices=styles
+        chosen=(fun p -> same_paragraph p (Format.paragraph (now ())))
+        on_choose=style
+      />
+      <Tools tools lit on_press=use />
+      <Glue />
+    </Navigator>
+  in
+  <Window
+    size=(44., 40.)
+    margin=false
+    menus
+    on_drop=open_paths
+    title=((if R.get is_changed then "• " else "") ^ R.get name)
+    on_close=close>
+    <Column spacing=No_spacing>
+      <Pages shown=(if is_editing () then 1 else 0)>
+        reader <Column spacing=No_spacing>formatting area</Column>
+      </Pages>
+      <Separator />
+      <Row spacing=No_spacing>
+        <Tools tools=modes labelled=true lit=is_mode on_press=(R.set set_mode)
+        />
+        (status ~words ~text ())
+      </Row>
+    </Column>
+  </Window>;
+  R.create_effect (fun () ->
+      View.focus (if is_editing () then area else reader))
+
+let () =
+  Eio_main.run @@ fun _env ->
+  App.main ~id:signature
+    ~about:
+      {
+        name = "Markdown";
+        version = "0.1";
+        description = "Reads and edits Markdown files.";
+        maker = "Sente";
+        since = 2026;
+      }
+    program

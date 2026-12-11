@@ -1,0 +1,5 @@
+(executable
+ (name markdown)
+ (libraries guitype document pdf eio eio_main unix)
+ (preprocess
+  (pps ppx_guitype)))
