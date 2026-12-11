@@ -1,5 +1,5 @@
 #!/bin/bash
-NAME=markdown VERSION=0.1 REVISION=15
+NAME=markdown VERSION=0.1 REVISION=18
 SUMMARY="Markdown, a reader and editor of Markdown files"
 DESCRIPTION="Opens a Markdown file as a page to read, and edits it as it is \
 written, its headings, lists and emphasis shown as they will look."

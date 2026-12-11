@@ -812,9 +812,10 @@ let program () =
       <Glue />
     </Navigator>
   in
+  let gap : spacing = Ems 0.25 in
   <Window
     size=(44., 40.)
-    margin=false
+    margin=No_spacing
     menus
     on_drop=open_paths
     title=((if R.get is_changed then "• " else "") ^ R.get name)
@@ -824,7 +825,7 @@ let program () =
         reader <Column spacing=No_spacing>formatting area</Column>
       </Pages>
       <Separator />
-      <Row spacing=No_spacing>
+      <Row spacing=No_spacing margin_left=gap margin_top=gap margin_bottom=gap>
         <Tools tools=modes labelled=true lit=is_mode on_press=(R.set set_mode)
         />
         (status ~words ~text ())
