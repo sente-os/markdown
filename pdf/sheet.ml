@@ -97,14 +97,26 @@ let of_drawing paper ~from ~upto ~measure ~number drawing =
                 (Printf.sprintf "%s rg %s f"
                    (rgb (packed color))
                    (outline path))))
-    | Stroke (color, width, path) when is_on (extent path) ->
+    | Stroke (color, width, _ends, path) when is_on (extent path) ->
         Some
           (Code
              (within
                 (Printf.sprintf "%s RG %.2f w %s S"
                    (rgb (packed color))
                    width (outline path))))
-    | Text { text; at; align; color; size; bold; face; within = _; cut = _ }
+    | Text
+        {
+          text;
+          at;
+          align;
+          color;
+          size;
+          bold;
+          face;
+          within = _;
+          cut = _;
+          angle = _;
+        }
       when is_on (at.y, at.y) ->
         let width = measure ~bold ~face ~size text in
         let left =
