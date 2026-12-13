@@ -61,12 +61,10 @@ let store path contents : (stored, error) result =
      | Ok () | Error _ -> ());
   Ok { path; contents; modified }
 
-let refuse text = Dialog.alert ~kind:Stop ~text ~buttons:[ ("OK", ()) ] ()
-
 let start program arguments =
   match Program.start ~arguments program with
   | Ok () -> ()
-  | Error e -> refuse (Program.error_to_string e)
+  | Error e -> Dialog.tell ~kind:Stop (Program.error_to_string e)
 
 let new_window arguments = start Sys.executable_name arguments
 
@@ -114,16 +112,20 @@ let is_markdown path =
 (* Only a document is opened: anything else a file says to open is shown in
    its folder, as it may be a program. *)
 let follow ~folder address =
-  if is_web address then start "/bin/open" [ address ]
+  if is_web address then
+    match Program.open_url address with
+    | Ok () -> ()
+    | Error e -> Dialog.tell ~kind:Stop (Program.error_to_string e)
   else if not (String.starts_with ~prefix:"#" address) then
     let path = local ~folder address in
     if not (Sys.file_exists path) then
-      refuse (Printf.sprintf "There is no \u{201c}%s\u{201d}." address)
+      Dialog.tell ~kind:Stop
+        (Printf.sprintf "There is no \u{201c}%s\u{201d}." address)
     else if is_markdown path then new_window [ path ]
     else
-      match Haiku.Tracker.show path with
+      match Files.reveal path with
       | Ok () -> ()
-      | Error e -> refuse (Haiku.error_to_string e)
+      | Error e -> Dialog.tell ~kind:Stop (Files.error_to_string e)
 
 (* A word's width is asked for over and over as a page is set again. *)
 let measure =
@@ -396,7 +398,8 @@ let mark path =
 let mark_all () =
   let seen = Hashtbl.create 64 and found = Eio.Stream.create Int.max_int in
   let paths =
-    Haiku.Query.live ~volumes:[ "/boot/home" ]
+    Haiku.Query.live
+      ~volumes:[ Files.folder Home ]
       (Const
          (Some
             {|((name=="*.[mM][dD]")||(name=="*.[mM][aA][rR][kK][dD][oO][wW][nN]"))|}))
@@ -445,7 +448,7 @@ let program () =
     R.create_memo ~equals:String.equal (fun () ->
         match R.get stored with
         | Some { path; _ } -> Filename.dirname path
-        | None -> "/boot/home")
+        | None -> Files.folder Home)
   in
   let page = R.create_memo (fun () -> Page.of_string (R.get text)) in
   let words =
@@ -473,7 +476,7 @@ let program () =
         R.set set_stored (Some written);
         true
     | Error e ->
-        refuse
+        Dialog.tell ~kind:Stop
           (Printf.sprintf "\u{201c}%s\u{201d} could not be saved. %s"
              (Filename.basename path) (error_to_string e));
         false
@@ -516,7 +519,7 @@ let program () =
             match Haiku.File_type.set ~type_:"application/pdf" path with
             | Ok () | Error _ -> ())
         | Error e ->
-            refuse
+            Dialog.tell ~kind:Stop
               (Printf.sprintf "\u{201c}%s\u{201d} could not be exported. %s"
                  (Filename.basename path)
                  (Pdf.File.error_to_string e)))
@@ -549,7 +552,7 @@ let program () =
             R.set set_history (History.start (start_of loaded.contents.text));
             R.set set_mode Read)
     | Error e ->
-        refuse
+        Dialog.tell ~kind:Stop
           (Printf.sprintf "\u{201c}%s\u{201d} could not be opened. %s"
              (Filename.basename path) (error_to_string e))
   in
@@ -666,19 +669,22 @@ let program () =
   in
   let file_menu =
     <Menu title="File">
-      <Menu.Item shortcut=(Command 'n') on_click=(fun () -> new_window [])>
+      <Menu.Item
+        shortcut=(Command (Char 'n')) on_click=(fun () -> new_window [])>
         "New"
       </Menu.Item>
-      <Menu.Item shortcut=(Command 'o') on_click=ask_open>"Open…"</Menu.Item>
+      <Menu.Item shortcut=(Command (Char 'o')) on_click=ask_open>
+        "Open…"
+      </Menu.Item>
       <Menu.Separator />
       <Menu.Item
-        shortcut=(Command 's')
+        shortcut=(Command (Char 's'))
         enabled=(R.get is_changed || Option.is_none (R.get stored))
         on_click=(fun () -> ignore (save () : bool))>
         (if Option.is_none (R.get stored) then "Save…" else "Save")
       </Menu.Item>
       <Menu.Item
-        shortcut=(Shift_command 's')
+        shortcut=(Shift_command (Char 's'))
         on_click=(fun () -> ignore (save_as () : bool))>
         "Save as…"
       </Menu.Item>
@@ -689,32 +695,32 @@ let program () =
   let edit_menu =
     <Menu title="Edit">
       <Menu.Item
-        shortcut=(Command 'z')
+        shortcut=(Command (Char 'z'))
         enabled=(is_editing () && can History.undo)
         on_click=(undo History.undo)>
         "Undo"
       </Menu.Item>
       <Menu.Item
-        shortcut=(Shift_command 'z')
+        shortcut=(Shift_command (Char 'z'))
         enabled=(is_editing () && can History.redo)
         on_click=(undo History.redo)>
         "Redo"
       </Menu.Item>
       <Menu.Separator />
       <Menu.Item
-        shortcut=(Command 'x')
+        shortcut=(Command (Char 'x'))
         enabled=(is_editing ())
         on_click=(fun () -> Text_area.cut area)>
         "Cut"
       </Menu.Item>
-      <Menu.Item shortcut=(Command 'c') on_click=copy>"Copy"</Menu.Item>
+      <Menu.Item shortcut=(Command (Char 'c')) on_click=copy>"Copy"</Menu.Item>
       <Menu.Item
-        shortcut=(Command 'v')
+        shortcut=(Command (Char 'v'))
         enabled=(is_editing ())
         on_click=(fun () -> Text_area.paste area)>
         "Paste"
       </Menu.Item>
-      <Menu.Item shortcut=(Command 'a') on_click=select_all>
+      <Menu.Item shortcut=(Command (Char 'a')) on_click=select_all>
         "Select all"
       </Menu.Item>
     </Menu>
@@ -725,11 +731,15 @@ let program () =
   let format_menu =
     <Menu title="Format">
       <Menu.Item
-        shortcut=(Command 'b') enabled=(is_editing ()) on_click=(marked Bold)>
+        shortcut=(Command (Char 'b'))
+        enabled=(is_editing ())
+        on_click=(marked Bold)>
         "Bold"
       </Menu.Item>
       <Menu.Item
-        shortcut=(Command 'i') enabled=(is_editing ()) on_click=(marked Italic)>
+        shortcut=(Command (Char 'i'))
+        enabled=(is_editing ())
+        on_click=(marked Italic)>
         "Italic"
       </Menu.Item>
       <Menu.Item enabled=(is_editing ()) on_click=(marked Struck)>
@@ -740,23 +750,25 @@ let program () =
       </Menu.Item>
       <Menu.Separator />
       <Menu.Item
-        shortcut=(Command '0') enabled=(is_editing ()) on_click=(styled Text)>
+        shortcut=(Command (Char '0'))
+        enabled=(is_editing ())
+        on_click=(styled Text)>
         "Text"
       </Menu.Item>
       <Menu.Item
-        shortcut=(Command '1')
+        shortcut=(Command (Char '1'))
         enabled=(is_editing ())
         on_click=(styled (Heading 1))>
         "Heading 1"
       </Menu.Item>
       <Menu.Item
-        shortcut=(Command '2')
+        shortcut=(Command (Char '2'))
         enabled=(is_editing ())
         on_click=(styled (Heading 2))>
         "Heading 2"
       </Menu.Item>
       <Menu.Item
-        shortcut=(Command '3')
+        shortcut=(Command (Char '3'))
         enabled=(is_editing ())
         on_click=(styled (Heading 3))>
         "Heading 3"
@@ -776,7 +788,7 @@ let program () =
       </Menu.Item>
       <Menu.Separator />
       <Menu.Item
-        shortcut=(Command 'k')
+        shortcut=(Command (Char 'k'))
         enabled=(is_editing ())
         on_click=(fun () -> use Link)>
         "Link"
@@ -795,7 +807,8 @@ let program () =
         checked=(is_mode Read) on_click=(fun () -> R.set set_mode Read)>
         "Read"
       </Menu.Item>
-      <Menu.Item shortcut=(Command 'e') checked=(is_editing ()) on_click=turn>
+      <Menu.Item
+        shortcut=(Command (Char 'e')) checked=(is_editing ()) on_click=turn>
         "Edit"
       </Menu.Item>
     </Menu>
