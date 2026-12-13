@@ -828,6 +828,7 @@ let program () =
   let gap : spacing = Ems 0.25 in
   <Window
     size=(44., 40.)
+    document=true
     margin=No_spacing
     menus
     on_drop=open_paths
