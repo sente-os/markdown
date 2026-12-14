@@ -12,6 +12,12 @@ module Layout = Document.Layout
 module Page = Document.Page
 module Source = Document.Source
 
+(* The log Markdown writes on, as [markdown]: Guitype.Log sends it to the
+   system's log. *)
+let src = Logs.Src.create "markdown" ~doc:"Markdown, the program"
+
+module L = (val Logs.src_log src : Logs.LOG)
+
 let signature = "application/x-vnd.sente-markdown"
 let markdown = "text/markdown"
 
@@ -391,8 +397,9 @@ let mark path =
       match Haiku.File_type.set ~type_:markdown path with
       | Ok () -> ()
       | Error e ->
-          prerr_endline
-            ("Markdown could not mark a file: " ^ Haiku.error_to_string e))
+          L.warn (fun m ->
+              m "a file was not given the type %s: %s" markdown
+                (Haiku.error_to_string e)))
   | Some _ | None -> ()
 
 let mark_all () =
@@ -421,8 +428,8 @@ let program () =
   (match Haiku.File_type.claim markdown ~app:signature with
   | Ok () -> ()
   | Error e ->
-      prerr_endline
-        ("Markdown could not claim its files: " ^ Haiku.error_to_string e));
+      L.warn (fun m ->
+          m "the type %s was not claimed: %s" markdown (Haiku.error_to_string e)));
   mark_all ();
   let stored, set_stored = R.create_signal None in
   let history, set_history = R.create_signal (History.start (start_of "")) in
@@ -850,6 +857,7 @@ let program () =
       View.focus (if is_editing () then area else reader))
 
 let () =
+  Log.setup ();
   Eio_main.run @@ fun _env ->
   App.main ~id:signature
     ~about:
