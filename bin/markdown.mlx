@@ -3,6 +3,7 @@
    its own, in a process of its own, as StyledEdit's do. *)
 
 open Guitype
+module Haiku = Guitype_haiku
 module R = Reactive
 module D = Drawing
 module File = Document.File
