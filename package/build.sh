@@ -25,4 +25,4 @@ MENU=$STAGE$PREFIX/data/deskbar/menu/Applications
 mkdir -p "$MENU"
 ln -s ../../../../apps/Markdown "$MENU/Markdown"
 # PDFHummus is in the program: the static library in the disks it is built in.
-create_package lib:libcurl
+create_package
