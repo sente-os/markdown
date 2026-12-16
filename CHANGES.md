@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A new icon, Markdown's own mark, drawn to Haiku's guidelines.
 - Built on guitype 0.6.
 
 ## 0.1.0 (2026-12-13)
