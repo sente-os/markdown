@@ -3,6 +3,8 @@
 A reader and editor of Markdown files for [Haiku](https://www.haiku-os.org)
 and [air/OS](https://airos.works).
 
+![Markdown on the desktop](https://raw.githubusercontent.com/sente-os/packages/main/registry/markdown/screenshot-1.png)
+
 A file opens as a page to read. Edit it as it is written, with its headings,
 lists and emphasis shown as they will look, tick a task on the page, or export
 it as a PDF.
