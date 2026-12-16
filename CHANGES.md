@@ -1,9 +1,13 @@
 # Changes
 
-## Unreleased
+## 0.2.0 (2026-12-16)
+
+A new icon, and one library fewer to install.
+
+### New
 
 - A new icon, Markdown's own mark, drawn to Haiku's guidelines.
-- Built on guitype 0.6.
+- Markdown needs no libcurl.
 
 ## 0.1.0 (2026-12-13)
 
